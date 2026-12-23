@@ -18,6 +18,72 @@
 #ifndef KERNELS_CUH_
 #define KERNELS_CUH_
 
+#if defined(NVBW_MUSA) || defined(NVBW_MUSA_SLICE) || defined(__MUSA__) || defined(__MUSACC__)
+
+// The copy-kernel slice deliberately uses the MUSA runtime surface instead of
+// the full nvbandwidth driver/NVML surface.  Keeping these aliases here makes
+// the production launch API explicit and leaves the CUDA declarations below
+// unchanged for the normal build.
+#include <musa_runtime.h>
+
+// The fixed oracle uses the CUDA driver spelling for setup and validation;
+// map that surface to the equivalent MUSA driver API in this slice.
+using CUresult = MUresult;
+using CUdevice = MUdevice;
+using CUcontext = MUcontext;
+using CUstream = MUstream;
+using CUdeviceptr = MUdeviceptr;
+#define CUDA_SUCCESS MUSA_SUCCESS
+#define CU_STREAM_DEFAULT MU_STREAM_DEFAULT
+#define CU_MEMORYTYPE_DEVICE MU_MEMORYTYPE_DEVICE
+#define CU_POINTER_ATTRIBUTE_MEMORY_TYPE MU_POINTER_ATTRIBUTE_MEMORY_TYPE
+#define CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL MU_POINTER_ATTRIBUTE_DEVICE_ORDINAL
+#define cuInit muInit
+#define cuDeviceGet muDeviceGet
+#define cuCtxCreate muCtxCreate
+#define cuStreamCreate muStreamCreate
+#define cuMemAlloc muMemAlloc
+#define cuMemcpyHtoD muMemcpyHtoD
+#define cuMemcpyDtoH muMemcpyDtoH
+#define cuStreamSynchronize muStreamSynchronize
+#define cuPointerGetAttribute muPointerGetAttribute
+#define cuMemFree muMemFree
+#define cuStreamDestroy muStreamDestroy
+#define cuCtxDestroy muCtxDestroy
+
+using nv_bw_stream_t = musaStream_t;
+using nv_bw_error_t = musaError_t;
+
+const unsigned long long DEFAULT_SPIN_KERNEL_TIMEOUT_MS = 10000ULL;
+
+// Keep the slice on the portable typed-pointer path; the CUDA branch retains
+// its cache-global intrinsics independently below.
+#define NVBW_LOAD_UINT4(ptr) (*(ptr))
+#define NVBW_STORE_UINT4(ptr, value) (*(ptr) = (value))
+
+nv_bw_error_t launchSimpleCopyKernel(nv_bw_stream_t stream, uint4 *dst,
+                                     const uint4 *src, size_t elementCount,
+                                     unsigned int blockThreads,
+                                     unsigned long long loopCount);
+nv_bw_error_t launchStridingMemcpyKernel(nv_bw_stream_t stream, uint4 *dst,
+                                          const uint4 *src, size_t elementCount,
+                                          unsigned int blocks,
+                                          unsigned int blockThreads,
+                                          unsigned long long loopCount);
+
+nv_bw_error_t spinKernel(volatile int *latch, nv_bw_stream_t stream,
+                         unsigned long long timeoutMs = DEFAULT_SPIN_KERNEL_TIMEOUT_MS);
+nv_bw_error_t spinKernelMultistage(volatile int *latch1, volatile int *latch2,
+                                   nv_bw_stream_t stream,
+                                   unsigned long long timeoutMs = DEFAULT_SPIN_KERNEL_TIMEOUT_MS);
+nv_bw_error_t memsetKernel(nv_bw_stream_t stream, MUdeviceptr buffer,
+                           MUdeviceptr pattern, unsigned long long num_elements,
+                           unsigned int num_pattern_elements);
+nv_bw_error_t memcmpKernel(nv_bw_stream_t stream, MUdeviceptr buffer,
+                           MUdeviceptr pattern, unsigned long long num_elements,
+                           unsigned int num_pattern_elements, MUdeviceptr errorFlag);
+
+#else
 #include <cuda.h>
 #include "common.h"
 #include "inline_common.h"
@@ -54,4 +120,6 @@ CUresult memcmpKernel(CUstream stream, CUdeviceptr buffer, CUdeviceptr pattern, 
 CUresult multicastMemcmpKernel(CUstream stream, CUdeviceptr buffer, CUdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements, CUdeviceptr errorFlag);
 
 CUresult memclearKernelByWarpParity(CUstream stream, CUdeviceptr buffer, size_t size, bool clearOddWarpIndexed);
+
+#endif  // NVBW_MUSA_SLICE
 #endif  // KERNELS_CUH_

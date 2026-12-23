@@ -15,6 +15,250 @@
  * limitations under the License.
  */
 
+#if defined(NVBW_MUSA) || defined(NVBW_MUSA_SLICE) || defined(__MUSA__) || defined(__MUSACC__)
+
+#include "kernels.cuh"
+
+// These are the repository-owned copy kernels adapted for MUSA.  The
+// element-count argument is intentionally explicit in this slice: unlike the
+// benchmark's MiB-sized CUDA callers, the deterministic harness exercises
+// arbitrary lengths and verifies that a non-multiple tail is not touched.
+__global__ void simpleCopyKernel(uint4 *dst, const uint4 *src,
+                                 size_t elementCount) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < elementCount) {
+        NVBW_STORE_UINT4(dst + idx, NVBW_LOAD_UINT4(src + idx));
+    }
+}
+
+__global__ void stridingMemcpyKernel(unsigned int totalThreadCount,
+                                     unsigned long long loopCount,
+                                     uint4 *dst, const uint4 *src,
+                                     size_t chunkSizeInElement,
+                                     size_t elementCount) {
+    const size_t from = static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (from >= totalThreadCount) return;
+
+    // Keep the original kernel's chunked, grid-stride shape while adding a
+    // final element bound for the slice's tail/guard tests.
+    const size_t requestedEnd = from + chunkSizeInElement * totalThreadCount;
+    const size_t chunkEnd = requestedEnd < elementCount ? requestedEnd : elementCount;
+    const size_t bigChunkEnd = from + (chunkSizeInElement / 12) *
+                               12 * totalThreadCount;
+    for (unsigned long long loop = 0; loop < loopCount; ++loop) {
+        size_t i = from;
+        // Preserve the CUDA kernel's twelve-way load/store pipeline.  The
+        // explicit bounds keep the final partial chunk inside the payload.
+        while (i < bigChunkEnd && i + 11 * totalThreadCount < chunkEnd) {
+            uint4 pipe0 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe1 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe2 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe3 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe4 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe5 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe6 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe7 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe8 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe9 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe10 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+            uint4 pipe11 = NVBW_LOAD_UINT4(src + i); i += totalThreadCount;
+
+            size_t out = i - 12 * totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe0); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe1); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe2); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe3); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe4); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe5); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe6); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe7); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe8); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe9); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe10); out += totalThreadCount;
+            NVBW_STORE_UINT4(dst + out, pipe11);
+        }
+        while (i < chunkEnd) {
+            NVBW_STORE_UINT4(dst + i, NVBW_LOAD_UINT4(src + i));
+            i += totalThreadCount;
+        }
+    }
+}
+
+nv_bw_error_t launchSimpleCopyKernel(nv_bw_stream_t stream, uint4 *dst,
+                                     const uint4 *src, size_t elementCount,
+                                     unsigned int blockThreads,
+                                     unsigned long long loopCount) {
+    if (dst == nullptr || src == nullptr || blockThreads == 0 ||
+        elementCount == 0 || loopCount == 0) {
+        return musaErrorInvalidValue;
+    }
+    const size_t blocksNeeded = elementCount / blockThreads +
+        (elementCount % blockThreads != 0 ? 1 : 0);
+    if (blocksNeeded > static_cast<size_t>(0xFFFFFFFFu)) {
+        return musaErrorInvalidValue;
+    }
+    const unsigned int blocks = static_cast<unsigned int>(blocksNeeded);
+    for (unsigned long long loop = 0; loop < loopCount; ++loop) {
+        simpleCopyKernel<<<blocks, blockThreads, 0, stream>>>(dst, src, elementCount);
+    }
+    return musaGetLastError();
+}
+
+nv_bw_error_t launchStridingMemcpyKernel(nv_bw_stream_t stream, uint4 *dst,
+                                          const uint4 *src, size_t elementCount,
+                                          unsigned int blocks,
+                                          unsigned int blockThreads,
+                                          unsigned long long loopCount) {
+    if (dst == nullptr || src == nullptr || blocks == 0 || blockThreads == 0 ||
+        elementCount == 0 || loopCount == 0 ||
+        blocks > 0xFFFFFFFFu / blockThreads) {
+        return musaErrorInvalidValue;
+    }
+    const unsigned int totalThreadCount = blocks * blockThreads;
+    const size_t chunkSizeInElement = elementCount / totalThreadCount +
+        (elementCount % totalThreadCount != 0 ? 1 : 0);
+    stridingMemcpyKernel<<<blocks, blockThreads, 0, stream>>>(
+        totalThreadCount, loopCount, dst, src, chunkSizeInElement, elementCount);
+    return musaGetLastError();
+}
+
+__global__ void spinKernelDevice(volatile int *latch,
+                                 const unsigned long long timeoutClocks) {
+    if (latch == nullptr) {
+        return;
+    }
+    const unsigned long long endTime = clock64() + timeoutClocks;
+    while (!*latch) {
+        if (timeoutClocks != ~0ULL && clock64() > endTime) {
+            break;
+        }
+    }
+}
+
+nv_bw_error_t spinKernel(volatile int *latch, nv_bw_stream_t stream,
+                         unsigned long long timeoutMs) {
+    if (latch == nullptr) {
+        return musaErrorInvalidValue;
+    }
+    const unsigned long long timeoutClocks =
+        timeoutMs == ~0ULL ? ~0ULL : timeoutMs * 1000000ULL;
+    spinKernelDevice<<<1, 1, 0, stream>>>(latch, timeoutClocks);
+    return musaGetLastError();
+}
+
+__global__ void spinKernelDeviceMultistage(
+    volatile int *latch1, volatile int *latch2,
+    const unsigned long long timeoutClocks) {
+    if (latch2 == nullptr) {
+        return;
+    }
+    if (latch1 != nullptr) {
+        const unsigned long long endTime = clock64() + timeoutClocks;
+        while (!*latch1) {
+            if (timeoutClocks != ~0ULL && clock64() > endTime) {
+                return;
+            }
+        }
+        __threadfence_system();
+        *latch2 = 1;
+    }
+    const unsigned long long endTime = clock64() + timeoutClocks;
+    while (!*latch2) {
+        if (timeoutClocks != ~0ULL && clock64() > endTime) {
+            break;
+        }
+    }
+}
+
+nv_bw_error_t spinKernelMultistage(volatile int *latch1,
+                                   volatile int *latch2,
+                                   nv_bw_stream_t stream,
+                                   unsigned long long timeoutMs) {
+    if (latch2 == nullptr) {
+        return musaErrorInvalidValue;
+    }
+    const unsigned long long timeoutClocks =
+        timeoutMs == ~0ULL ? ~0ULL : timeoutMs * 1000000ULL;
+    spinKernelDeviceMultistage<<<1, 1, 0, stream>>>(latch1, latch2,
+                                                     timeoutClocks);
+    return musaGetLastError();
+}
+
+__global__ void memsetKernelDevice(unsigned int *buffer,
+                                   const unsigned int *pattern,
+                                   unsigned long long num_elements,
+                                   unsigned int num_pattern_elements) {
+    if (buffer == nullptr || pattern == nullptr || num_pattern_elements == 0) {
+        return;
+    }
+    const unsigned long long idx =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < num_elements) {
+        buffer[idx] = pattern[idx % num_pattern_elements];
+    }
+}
+
+nv_bw_error_t memsetKernel(nv_bw_stream_t stream, MUdeviceptr buffer,
+                           MUdeviceptr pattern,
+                           unsigned long long num_elements,
+                           unsigned int num_pattern_elements) {
+    if (buffer == 0 || pattern == 0 || num_elements == 0 ||
+        num_pattern_elements == 0) {
+        return musaSuccess;
+    }
+    constexpr unsigned int threadsPerBlock = 256;
+    const unsigned long long blocks64 =
+        (num_elements + threadsPerBlock - 1) / threadsPerBlock;
+    if (blocks64 > 0xFFFFFFFFULL) {
+        return musaErrorInvalidValue;
+    }
+    memsetKernelDevice<<<static_cast<unsigned int>(blocks64), threadsPerBlock,
+                         0, stream>>>(reinterpret_cast<unsigned int *>(buffer),
+                                      reinterpret_cast<const unsigned int *>(pattern),
+                                      num_elements, num_pattern_elements);
+    return musaGetLastError();
+}
+
+__global__ void memcmpKernelDevice(const unsigned int *buffer,
+                                   const unsigned int *pattern,
+                                   unsigned long long num_elements,
+                                   unsigned int num_pattern_elements,
+                                   int *errorFlag) {
+    if (buffer == nullptr || pattern == nullptr || errorFlag == nullptr ||
+        num_pattern_elements == 0) {
+        return;
+    }
+    const unsigned long long idx =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < num_elements && buffer[idx] != pattern[idx % num_pattern_elements]) {
+        atomicCAS(errorFlag, 0, 1);
+    }
+}
+
+nv_bw_error_t memcmpKernel(nv_bw_stream_t stream, MUdeviceptr buffer,
+                           MUdeviceptr pattern,
+                           unsigned long long num_elements,
+                           unsigned int num_pattern_elements,
+                           MUdeviceptr errorFlag) {
+    if (buffer == 0 || pattern == 0 || errorFlag == 0 || num_elements == 0 ||
+        num_pattern_elements == 0) {
+        return musaSuccess;
+    }
+    constexpr unsigned int threadsPerBlock = 256;
+    const unsigned long long blocks64 =
+        (num_elements + threadsPerBlock - 1) / threadsPerBlock;
+    if (blocks64 > 0xFFFFFFFFULL) {
+        return musaErrorInvalidValue;
+    }
+    memcmpKernelDevice<<<static_cast<unsigned int>(blocks64), threadsPerBlock,
+                         0, stream>>>(reinterpret_cast<const unsigned int *>(buffer),
+                                      reinterpret_cast<const unsigned int *>(pattern),
+                                      num_elements, num_pattern_elements,
+                                      reinterpret_cast<int *>(errorFlag));
+    return musaGetLastError();
+}
+
+#else
 #include "kernels.cuh"
 #if __CUDA_ARCH__ >= 900
 // Compile-time compute capability checks fail without this
@@ -560,6 +804,9 @@ size_t multicastCopy(CUdeviceptr dstBuffer, CUdeviceptr srcBuffer, size_t size, 
 }
 
 __global__ void spinKernelDevice(volatile int *latch, const unsigned long long timeoutClocks) {
+    if (latch == nullptr) {
+        return;
+    }
     register unsigned long long endTime = clock64() + timeoutClocks;
     while (!*latch) {
         if (timeoutClocks != ~0ULL && clock64() > endTime) {
@@ -586,6 +833,9 @@ CUresult spinKernel(volatile int *latch, CUstream stream, unsigned long long tim
 }
 
 __global__ void spinKernelDeviceMultistage(volatile int *latch1, volatile int *latch2, const unsigned long long timeoutClocks) {
+    if (latch2 == nullptr) {
+        return;
+    }
     if (latch1) {
         register unsigned long long endTime = clock64() + timeoutClocks;
         while (!*latch1) {
@@ -594,6 +844,7 @@ __global__ void spinKernelDeviceMultistage(volatile int *latch1, volatile int *l
             }
         }
 
+        __threadfence_system();
         *latch2 = 1;
     }
 
@@ -632,6 +883,9 @@ CUresult spinKernelMultistage(volatile int *latch1, volatile int *latch2, CUstre
 }
 
 __global__ void memsetKernelDevice(CUdeviceptr buffer, CUdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements) {
+    if (buffer == 0 || pattern == 0 || num_pattern_elements == 0) {
+        return;
+    }
     unsigned long long idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int* buf = reinterpret_cast<unsigned int*>(buffer);
     unsigned int* pat = reinterpret_cast<unsigned int*>(pattern);
@@ -664,6 +918,9 @@ __global__ void memclearKernelByWarpParityDevice(CUdeviceptr buffer, bool clearO
 }
 
 __global__ void memcmpKernelDevice(CUdeviceptr buffer, CUdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements, CUdeviceptr errorFlag) {
+    if (buffer == 0 || pattern == 0 || errorFlag == 0 || num_pattern_elements == 0) {
+        return;
+    }
     unsigned long long idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int* buf = reinterpret_cast<unsigned int*>(buffer);
     unsigned int* pat = reinterpret_cast<unsigned int*>(pattern);
@@ -700,6 +957,9 @@ __global__ void multicastMemcmpKernelDevice(CUdeviceptr buffer, CUdeviceptr patt
 }
 
 CUresult memsetKernel(CUstream stream, CUdeviceptr buffer, CUdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements) {
+    if (buffer == 0 || pattern == 0 || num_elements == 0 || num_pattern_elements == 0) {
+        return CUDA_SUCCESS;
+    }
     unsigned threadsPerBlock = 1024;
     unsigned long long blocks = (num_elements + threadsPerBlock - 1) / threadsPerBlock;
 
@@ -730,6 +990,9 @@ CUresult memclearKernelByWarpParity(CUstream stream, CUdeviceptr buffer, size_t 
 }
 
 CUresult memcmpKernel(CUstream stream, CUdeviceptr buffer, CUdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements, CUdeviceptr errorFlag) {
+    if (buffer == 0 || pattern == 0 || errorFlag == 0 || num_elements == 0 || num_pattern_elements == 0) {
+        return CUDA_SUCCESS;
+    }
     unsigned threadsPerBlock = 1024;
     unsigned long long blocks = (num_elements + threadsPerBlock - 1) / threadsPerBlock;
 
@@ -957,3 +1220,4 @@ void preloadKernels(int deviceCount) {
 
 
 
+#endif  // NVBW_MUSA_SLICE
